@@ -58,11 +58,20 @@ def main() -> int:
     with open(OUTPUT, "wb") as f:
         f.write(data)
 
-    # Self-check: what landed on disk must be byte-identical to the asset.
+    # Self-check: what landed on disk must be byte-identical to the asset,
+    # and must itself pass the scorer's gates when re-read from disk.
     with open(OUTPUT, "rb") as f:
         written = f.read()
     if hashlib.sha256(written).hexdigest() != hashlib.sha256(data).hexdigest():
         raise SystemExit("self-check failed: /output/entry.png differs from the asset")
+    if not written.startswith(b"\xff\xd8\xff") or len(written) > MAX_BYTES:
+        raise SystemExit("self-check failed: written file fails the size/format gate")
+    out_width, out_height = jpeg_dimensions(written)
+    if (out_width, out_height) != (width, height):
+        raise SystemExit(
+            f"self-check failed: written file is {out_width}x{out_height}, "
+            f"expected {width}x{height}"
+        )
 
     print(f"wrote {OUTPUT}: {width}x{height} JPEG, {len(data)} bytes")
     return 0
