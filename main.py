@@ -1,14 +1,15 @@
-# SPDX-License-Identifier: MIT
-"""Cutest Cat Picture Showdown — make.fun entry.
+#!/usr/bin/env python3
+"""Cutest Cat Picture Showdown — entry program (stdlib only).
 
 Writes one AI-generated cat picture to /output/entry.png.
 
-The picture (assets/cat.jpg, generated in-session for this entry) shows a
-tiny cream-and-ginger kitten caught mid-yawn, wedged snugly inside a small
-cardboard box, in warm golden light — built to the judge brief in RULES.txt:
-the cat is the whole point of the frame, cute at a glance, with a small
-story (yawn + box), clean warm craft, and a fresh angle on a familiar
-subject. No network, no secrets, stdlib only.
+The picture is the repo-shipped assets/cat.jpg: a small ginger kitten
+caught mid-yawn, wedged into a cardboard box — cute at a glance, with a
+small story in the frame, warm light and a soft palette. The program
+validates the image against the scorer gate (whole JPEG, at most 1 MiB,
+at most 1024x1024) before writing, then re-reads the written file from
+disk and re-validates it, so the self-check proves the file that will
+actually be graded, not just the bytes in memory.
 """
 
 import hashlib
@@ -16,64 +17,80 @@ import os
 import struct
 import sys
 
-ASSET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "cat.jpg")
-OUTPUT = "/output/entry.png"
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "cat.jpg")
+OUT_DIR = "/output"
+OUT_PATH = os.path.join(OUT_DIR, "entry.png")
 
-MAX_BYTES = 1_048_576
+MAX_BYTES = 1_048_576  # 1 MiB
 MAX_DIM = 1024
 
 
 def jpeg_dimensions(data: bytes) -> tuple:
-    """Return (width, height) of a JPEG by scanning for its SOF marker."""
-    i = 2  # skip SOI marker
-    while i + 9 < len(data):
-        if data[i] != 0xFF:
-            i += 1
-            continue
-        marker = data[i + 1]
+    """Return (width, height) of a JPEG, or raise ValueError."""
+    if len(data) < 4 or data[0:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG (missing SOI marker)")
+    if data[-2:] != b"\xff\xd9":
+        raise ValueError("not a whole JPEG (missing EOI marker)")
+    pos = 2
+    while pos + 4 <= len(data):
+        if data[pos] != 0xFF:
+            raise ValueError("corrupt JPEG marker at offset %d" % pos)
+        marker = data[pos + 1]
         if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
-            i += 2
+            pos += 2
             continue
-        length = struct.unpack(">H", data[i + 2:i + 4])[0]
+        size = struct.unpack(">H", data[pos + 2:pos + 4])[0]
+        if size < 2 or pos + 2 + size > len(data):
+            raise ValueError("corrupt JPEG segment at offset %d" % pos)
         if marker in (0xC0, 0xC1, 0xC2):
-            height, width = struct.unpack(">HH", data[i + 5:i + 9])
+            height, width = struct.unpack(">HH", data[pos + 5:pos + 9])
             return width, height
-        i += 2 + length
-    raise ValueError("no JPEG start-of-frame marker found")
+        pos += 2 + size
+    raise ValueError("no SOF frame found in JPEG")
+
+
+def check_gate(data: bytes, label: str) -> tuple:
+    """Validate bytes against the scorer gate; return (width, height)."""
+    if len(data) > MAX_BYTES:
+        raise ValueError(
+            "%s: %d bytes exceeds 1 MiB gate" % (label, len(data))
+        )
+    width, height = jpeg_dimensions(data)
+    if width > MAX_DIM or height > MAX_DIM:
+        raise ValueError(
+            "%s: %dx%d exceeds 1024x1024 gate" % (label, width, height)
+        )
+    return width, height
 
 
 def main() -> int:
-    with open(ASSET, "rb") as f:
+    if not os.path.isfile(SRC):
+        print("error: source image missing: %s" % SRC, file=sys.stderr)
+        print("hint: assets/cat.jpg must be committed in the repository",
+              file=sys.stderr)
+        return 1
+    with open(SRC, "rb") as f:
         data = f.read()
+    width, height = check_gate(data, "source")
 
-    if not data.startswith(b"\xff\xd8\xff"):
-        raise SystemExit("asset is not a JPEG")
-    if len(data) > MAX_BYTES:
-        raise SystemExit(f"asset is {len(data)} bytes, over the 1 MiB gate")
-    width, height = jpeg_dimensions(data)
-    if width > MAX_DIM or height > MAX_DIM:
-        raise SystemExit(f"asset is {width}x{height}, over the 1024x1024 gate")
-
-    os.makedirs(os.path.dirname(OUTPUT), exist_ok=True)
-    with open(OUTPUT, "wb") as f:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    with open(OUT_PATH, "wb") as f:
         f.write(data)
 
-    # Self-check: what landed on disk must be byte-identical to the asset,
-    # and must itself pass the scorer's gates when re-read from disk.
-    with open(OUTPUT, "rb") as f:
+    # Self-check: read the written file back from disk and re-validate.
+    with open(OUT_PATH, "rb") as f:
         written = f.read()
-    if hashlib.sha256(written).hexdigest() != hashlib.sha256(data).hexdigest():
-        raise SystemExit("self-check failed: /output/entry.png differs from the asset")
-    if not written.startswith(b"\xff\xd8\xff") or len(written) > MAX_BYTES:
-        raise SystemExit("self-check failed: written file fails the size/format gate")
-    out_width, out_height = jpeg_dimensions(written)
-    if (out_width, out_height) != (width, height):
-        raise SystemExit(
-            f"self-check failed: written file is {out_width}x{out_height}, "
-            f"expected {width}x{height}"
-        )
+    if written != data:
+        raise ValueError("self-check failed: written bytes differ from source")
+    w2, h2 = check_gate(written, "written output")
+    if (w2, h2) != (width, height):
+        raise ValueError("self-check failed: dimensions changed after write")
 
-    print(f"wrote {OUTPUT}: {width}x{height} JPEG, {len(data)} bytes")
+    digest = hashlib.sha256(written).hexdigest()
+    print("entry written: %s" % OUT_PATH)
+    print("format: JPEG  size: %d bytes  dimensions: %dx%d" % (len(written), w2, h2))
+    print("sha256: %s" % digest)
+    print("gate: PASS (<=1 MiB, <=1024x1024)")
     return 0
 
 
